@@ -203,7 +203,7 @@ unsafe extern "system" fn cap_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if down {
             if let Some((id, _seq)) = crate::overlay::match_extra(vk, &held) {
                 let _ = was_held;
-                crate::overlay::fire(id);
+                crate::overlay::fire_async(id);
                 return LRESULT(1);
             }
         }

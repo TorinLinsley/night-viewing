@@ -425,8 +425,7 @@ fn run() {
 fn push_binding(id: i32, spec: &str, hk: &mut Vec<(i32, u32, u32, String)>, ext: &mut Vec<(i32, Vec<u32>)>) {
     match crate::hotkey::standard(spec) {
         Some((mods, vk)) => {
-            let _ = (mods, hk);
-            ext.push((id, crate::hotkey::parse_seq(spec).unwrap_or_else(|| vec![crate::hotkey::canon(vk)])));
+            hk.push((id, mods, vk, spec.to_string()));
         }
         None => {
             if let Some(seq) = crate::hotkey::parse_seq(spec) {
@@ -457,6 +456,20 @@ pub fn match_extra(vk: u32, held: &[u32]) -> Option<(i32, Vec<u32>)> {
 
 pub fn fire(id: i32) {
     handle_hotkey(id);
+}
+
+pub fn fire_async(id: i32) {
+    let h = CONTROL.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), 0x0312, WPARAM(id as usize), LPARAM(0));
+        }
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("night-viewing-fire".into())
+            .stack_size(64 * 1024)
+            .spawn(move || handle_hotkey(id));
+    }
 }
 
 fn handle_hotkey(raw: i32) {
