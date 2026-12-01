@@ -27,6 +27,20 @@ fn find_rc() -> Option<PathBuf> {
             }
         }
     }
+    for drive in ["C", "D", "E", "F", "G"] {
+        let base = PathBuf::from(format!("{}:\\Windows Kits\\10\\bin", drive));
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            versions.sort();
+            versions.reverse();
+            for v in versions {
+                let p = v.join("x64/rc.exe");
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
     let p = PathBuf::from("rc.exe");
     if Command::new(&p).arg("/?").output().is_ok() {
         return Some(p);

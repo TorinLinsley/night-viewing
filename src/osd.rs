@@ -345,6 +345,7 @@ fn round_points(r: RECT, rad: i32) -> Vec<POINT> {
 struct Row {
     hit: RECT,
     track: RECT,
+    icon: RECT,
     device: Option<String>,
 }
 
@@ -421,7 +422,16 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
             )
         };
 
-        monitor_icon(&mut p, LM_PAD + 2.0, cy - 7.5, 15.0, if enabled { sty.dim } else { sty.track });
+        let hidden = match device.as_ref() {
+            Some(dv) => cfg.hidden.iter().any(|d| d == dv),
+            None => false,
+        };
+        let on = if i == 0 { !cfg.hide } else { enabled && !cfg.hide && !hidden };
+        let icon_color = if on { sty.accent } else { sty.dim };
+        monitor_icon(&mut p, LM_PAD + 2.0, cy - 7.5, 15.0, icon_color);
+        if !on {
+            p.line(LM_PAD + 3.0, cy - 6.5, LM_PAD + 16.0, cy + 6.5, 1.6, sty.dim);
+        }
         let track_x = LM_PAD + 150.0;
         let lab = p.r(LM_PAD + 26.0, top, track_x - LM_PAD - 34.0, row_h);
         p.text(
@@ -463,6 +473,12 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
                 bottom: p.px(top + row_h),
             },
             track,
+            icon: RECT {
+                left: p.px(LM_PAD - 2.0),
+                top: p.px(top),
+                right: p.px(LM_PAD + 24.0),
+                bottom: p.px(top + row_h),
+            },
             device,
         });
     }
@@ -546,6 +562,15 @@ unsafe fn set_from_x(hwnd: HWND, st: &mut State, idx: usize, x: i32) {
     st.hide_at = Instant::now() + Duration::from_millis(3000);
 }
 
+fn toggle_row(st: &mut State, idx: usize) {
+    if idx == 0 {
+        st.core.toggle_hide_for(None);
+        return;
+    }
+    if let Some(dev) = st.rows[idx].device.clone() {
+        st.core.toggle_hide_for(Some(&dev));
+    }
+}
 fn hit(rows: &[Row], x: i32, y: i32) -> Option<usize> {
     rows.iter().position(|r| {
         x >= r.hit.left && x <= r.hit.right && y >= r.hit.top && y <= r.hit.bottom
@@ -678,6 +703,14 @@ unsafe extern "system" fn osd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_LBUTTONDOWN => {
                 let (x, y) = point(lparam);
                 if let Some(idx) = hit(&st.rows, x, y) {
+                    let ic = st.rows[idx].icon;
+                    if x >= ic.left && x <= ic.right && y >= ic.top && y <= ic.bottom {
+                        toggle_row(st, idx);
+                        st.hide_at = Instant::now() + Duration::from_millis(3000);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        let _ = UpdateWindow(hwnd);
+                        return LRESULT(0);
+                    }
                     st.drag = Some(idx);
                     let _ = SetCapture(hwnd);
                     set_from_x(hwnd, st, idx, x);

@@ -40,6 +40,7 @@ const HK_TOGGLE: i32 = 4;
 static ALPHA: AtomicU8 = AtomicU8::new(0);
 static WANT_VISIBLE: AtomicBool = AtomicBool::new(false);
 static HIDDEN: AtomicBool = AtomicBool::new(false);
+static HIDDEN_SET: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static TOPMOST: AtomicBool = AtomicBool::new(true);
 static PASSTHROUGH: AtomicBool = AtomicBool::new(true);
 static HOTKEYS: AtomicBool = AtomicBool::new(true);
@@ -62,6 +63,11 @@ pub fn apply(cfg: &Config) {
     let alpha = (pct * 255.0 / 100.0).round() as u8;
     ALPHA.store(alpha, Ordering::Relaxed);
     HIDDEN.store(cfg.hide, Ordering::Relaxed);
+    {
+        if let Ok(mut set) = HIDDEN_SET.lock() {
+            *set = cfg.hidden.clone();
+        }
+    }
     WANT_VISIBLE.store(!cfg.hide && alpha > 0, Ordering::Relaxed);
     TOPMOST.store(cfg.always_on_top, Ordering::Relaxed);
     PASSTHROUGH.store(cfg.passthrough, Ordering::Relaxed);
@@ -265,7 +271,11 @@ unsafe fn apply_visual() {
             } else {
                 (alpha, want)
             };
-            let (alpha, want) = if HIDDEN.load(Ordering::Relaxed) {
+            let per = HIDDEN_SET
+                .lock()
+                .map(|s| s.iter().any(|d| d == device))
+                .unwrap_or(false);
+            let (alpha, want) = if HIDDEN.load(Ordering::Relaxed) || per {
                 (0u8, false)
             } else {
                 (alpha, want)

@@ -273,6 +273,7 @@ enum Id {
     Display(usize),
     Lang,
     LangItem(usize),
+    HideChip,
 }
 
 #[derive(Clone, Copy)]
@@ -1094,7 +1095,11 @@ fn header(d: &mut Draw, pc: &Pal, g: &mut Gui, y: f32) -> f32 {
     let w = (tw as f32 / d.s) + 20.0;
     let r = d.r(d.w - PAD - w, y + 8.0, w, 22.0);
     d.round(r, 11.0, pc.track);
+    if g.cfg.hide {
+        d.stroke(r, 11.0, pc.dim, 1.0);
+    }
     d.text(r, &label, 10.4, pc.text, FMT_CENTER, false);
+    record(g, Id::HideChip, r);
 
     let lw = 124.0;
     let lr = d.r(d.w - PAD - w - 8.0 - lw, y + 8.0, lw, 22.0);
@@ -2452,6 +2457,10 @@ impl Gui {
                 self.push(|c| *c = fresh.clone());
             }
             Id::Btn(1) => self.core.quit(),
+            Id::HideChip => {
+                self.core.toggle_hide();
+                self.cfg = self.core.snapshot().0;
+            }
             Id::Lang => {
                 self.lang_open = !self.lang_open;
         if self.lang_open {

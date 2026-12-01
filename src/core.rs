@@ -104,8 +104,28 @@ impl Core {
         self.update(|c| c.opacity = value.clamp(0.0, MAX_LEVEL));
     }
 
+    pub fn toggle_hide_for(&self, device: Option<&str>) {
+        match device {
+            None => self.toggle_hide(),
+            Some(dev) => {
+                let dev = dev.to_string();
+                self.update(|c| {
+                    if let Some(pos) = c.hidden.iter().position(|d| d == &dev) {
+                        c.hidden.remove(pos);
+                    } else {
+                        c.hidden.push(dev.clone());
+                    }
+                });
+            }
+        }
+    }
     pub fn toggle_hide(&self) {
-        self.update(|c| c.hide = !c.hide);
+        self.update(|c| {
+            c.hide = !c.hide;
+            if !c.hide {
+                c.hidden.clear();
+            }
+        });
     }
 
     pub fn nudge_step(&self, dir: f32) {
@@ -136,7 +156,10 @@ impl Core {
             Some(dev) => {
                 let dev = dev.to_string();
                 self.update(move |c| {
-                    c.levels.insert(dev, value);
+                    if value > 0.0 {
+                        c.hidden.retain(|d| d != &dev);
+                    }
+                    c.levels.insert(dev.clone(), value);
                 })
             }
         }

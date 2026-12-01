@@ -60,6 +60,8 @@ fn default_step() -> f32 {
 pub struct Config {
     pub opacity: f32,
     pub hide: bool,
+    #[serde(default)]
+    pub hidden: Vec<String>,
     pub theme: ThemeMode,
     pub close_to_tray: bool,
     pub passthrough: bool,
@@ -88,6 +90,7 @@ impl Default for Config {
         Self {
             opacity: 0.0,
             hide: false,
+            hidden: Vec::new(),
             theme: ThemeMode::System,
             close_to_tray: true,
             passthrough: true,
