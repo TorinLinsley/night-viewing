@@ -22,6 +22,10 @@ pub fn key_name(vk: u32) -> String {
         0x08 => "Backspace".to_string(),
         0x13 => "Pause".to_string(),
         0x2C => "PrintScreen".to_string(),
+        0x10 => "Shift".to_string(),
+        0x11 => "Ctrl".to_string(),
+        0x12 => "Alt".to_string(),
+        0x5B => "Win".to_string(),
         v if (0x30..=0x39).contains(&v) => ((b'0' + (v - 0x30) as u8) as char).to_string(),
         v if (0x41..=0x5A).contains(&v) => ((b'A' + (v - 0x41) as u8) as char).to_string(),
         v if (0x60..=0x69).contains(&v) => format!("Num{}", v - 0x60),
@@ -184,9 +188,84 @@ pub fn format(mods: u32, vk: u32) -> String {
     out
 }
 
+pub const VK_SHIFT: u32 = 0x10;
+pub const VK_CTRL: u32 = 0x11;
+pub const VK_ALT: u32 = 0x12;
+pub const VK_WIN: u32 = 0x5B;
+
+pub fn canon(vk: u32) -> u32 {
+    match vk {
+        0xA0 | 0xA1 => VK_SHIFT,
+        0xA2 | 0xA3 => VK_CTRL,
+        0xA4 | 0xA5 => VK_ALT,
+        0x5C => VK_WIN,
+        v => v,
+    }
+}
+
+pub fn is_mod(vk: u32) -> bool {
+    matches!(canon(vk), VK_CTRL | VK_ALT | VK_SHIFT | VK_WIN)
+}
+
+pub fn parse_seq(spec: &str) -> Option<Vec<u32>> {
+    let mut seq: Vec<u32> = Vec::new();
+    for part in spec.split('+') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let low = p.to_ascii_lowercase();
+        let vk = match low.as_str() {
+            "ctrl" | "control" => VK_CTRL,
+            "alt" => VK_ALT,
+            "shift" => VK_SHIFT,
+            "win" | "super" | "meta" => VK_WIN,
+            _ => vk_from(&low)?,
+        };
+        let c = canon(vk);
+        if seq.last() != Some(&c) {
+            seq.push(c);
+        }
+    }
+    if seq.is_empty() {
+        None
+    } else {
+        Some(seq)
+    }
+}
+
+pub fn format_seq(seq: &[u32]) -> String {
+    seq.iter()
+        .map(|v| key_name(*v))
+        .collect::<Vec<String>>()
+        .join("+")
+}
+
+pub fn standard(spec: &str) -> Option<(u32, u32)> {
+    let seq = parse_seq(spec)?;
+    if seq.len() < 2 {
+        return None;
+    }
+    let (last, head) = seq.split_last()?;
+    if is_mod(*last) {
+        return None;
+    }
+    let mut mods = 0u32;
+    for v in head {
+        mods |= match *v {
+            VK_CTRL => M_CTRL,
+            VK_ALT => M_ALT,
+            VK_SHIFT => M_SHIFT,
+            VK_WIN => M_WIN,
+            _ => return None,
+        };
+    }
+    Some((mods, *last))
+}
+
 pub fn normalize(spec: &str) -> String {
-    match parse(spec) {
-        Some((m, v)) => format(m, v),
+    match parse_seq(spec) {
+        Some(seq) => format_seq(&seq),
         None => spec.to_string(),
     }
 }

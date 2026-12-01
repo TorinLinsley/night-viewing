@@ -58,9 +58,9 @@ const T_TOP: u8 = 5;
 static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CAP_HOOK: AtomicIsize = AtomicIsize::new(0);
 static CAP_HWND: AtomicIsize = AtomicIsize::new(0);
-static CAP_VK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static CAP_MODS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PRESSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HELD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static CAP_SEQ: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static CAP_SPEC: Mutex<Option<String>> = Mutex::new(None);
 static CAP_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const WM_CAPTURED: u32 = 0x0400 + 11;
@@ -108,20 +108,24 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn start_capture(hwnd: HWND) {
+fn ensure_hook(hwnd: HWND) {
     CAP_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-    CAPTURING.store(true, Ordering::SeqCst);
-    CAP_SINCE.store(now_ms(), Ordering::SeqCst);
     if CAP_HOOK.load(Ordering::SeqCst) == 0 {
         PRESSED.store(0, Ordering::SeqCst);
+        if let Ok(mut h) = HELD.lock() {
+            h.clear();
+        }
         let _ = std::thread::Builder::new()
             .name("night-viewing-hook".to_string())
             .stack_size(64 * 1024)
             .spawn(|| unsafe {
                 let mut hook: HHOOK = HHOOK(std::ptr::null_mut());
-                if let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(cap_hook), None, 0) {
-                    hook = h;
-                    CAP_HOOK.store(h.0 as isize, Ordering::SeqCst);
+                match SetWindowsHookExW(WH_KEYBOARD_LL, Some(cap_hook), None, 0) {
+                    Ok(h) => {
+                        hook = h;
+                        CAP_HOOK.store(h.0 as isize, Ordering::SeqCst);
+                    }
+                    Err(_e) => {}
                 }
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
@@ -139,11 +143,23 @@ fn start_capture(hwnd: HWND) {
     }
 }
 
+fn start_capture(hwnd: HWND) {
+    ensure_hook(hwnd);
+    if let Ok(mut sq) = CAP_SEQ.lock() {
+        sq.clear();
+    }
+    CAPTURING.store(true, Ordering::SeqCst);
+    CAP_SINCE.store(now_ms(), Ordering::SeqCst);
+}
+
 fn stop_capture() {
     CAPTURING.store(false, Ordering::SeqCst);
     PRESSED.store(0, Ordering::SeqCst);
     if let Ok(mut s) = CAP_SPEC.lock() {
         *s = None;
+    }
+    if let Ok(mut sq) = CAP_SEQ.lock() {
+        sq.clear();
     }
 }
 
@@ -164,37 +180,68 @@ unsafe extern "system" fn cap_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             PRESSED.fetch_and(!bit, Ordering::SeqCst);
         }
     }
+    let c = crate::hotkey::canon(vk);
+    let mut held = HELD.lock().map(|h| h.clone()).unwrap_or_default();
+    let was_held = held.contains(&c);
+    if down {
+        if !held.contains(&c) {
+            held.push(c);
+        }
+        if let Ok(mut h) = HELD.lock() {
+            *h = held.clone();
+        }
+    } else if up {
+        held.retain(|k| *k != c);
+        if let Ok(mut h) = HELD.lock() {
+            *h = held.clone();
+        }
+    }
     if CAPTURING.load(Ordering::SeqCst) && now_ms().saturating_sub(CAP_SINCE.load(Ordering::SeqCst)) > 120_000 {
         CAPTURING.store(false, Ordering::SeqCst);
     }
     if !CAPTURING.load(Ordering::SeqCst) {
+        if down {
+            if let Some((id, _seq)) = crate::overlay::match_extra(vk, &held) {
+                let _ = was_held;
+                crate::overlay::fire(id);
+                return LRESULT(1);
+            }
+        }
         return CallNextHookEx(None, code, w, l);
     }
     if vk == 0x2C {
         return CallNextHookEx(None, code, w, l);
     }
-    if down && is_modifier(vk) {
-        return LRESULT(1);
-    }
+    let hwnd = HWND(CAP_HWND.load(Ordering::SeqCst) as *mut c_void);
     if down {
-        let hwnd = HWND(CAP_HWND.load(Ordering::SeqCst) as *mut c_void);
         if vk == 0x1B {
-            CAP_VK.store(0, Ordering::SeqCst);
-            CAP_MODS.store(0, Ordering::SeqCst);
             CAPTURING.store(false, Ordering::SeqCst);
             let _ = PostMessageW(Some(hwnd), WM_CAPTURED, WPARAM(0), LPARAM(0));
             return LRESULT(1);
         }
-        let mods = tracked_mods();
-        if mods != 0 && vk >= 0x08 && vk <= 0xFE && vk != 0xE7 {
-            CAP_VK.store(vk, Ordering::SeqCst);
-            CAP_MODS.store(mods, Ordering::SeqCst);
-            CAPTURING.store(false, Ordering::SeqCst);
-            let _ = PostMessageW(Some(hwnd), WM_CAPTURED, WPARAM(0), LPARAM(0));
+        if vk >= 0x08 && vk <= 0xFE && vk != 0xE7 {
+            if let Ok(mut sq) = CAP_SEQ.lock() {
+                if !sq.contains(&c) {
+                    sq.push(c);
+                }
+            }
         }
         return LRESULT(1);
     }
-    if up && is_modifier(vk) {
+    if up {
+        if held.is_empty() {
+            let seq = CAP_SEQ.lock().map(|s| s.clone()).unwrap_or_default();
+            if seq.iter().any(|k| !crate::hotkey::is_mod(*k)) {
+                let spec = crate::hotkey::format_seq(&seq);
+                if let Ok(mut sp) = CAP_SPEC.lock() {
+                    *sp = Some(spec);
+                }
+                CAPTURING.store(false, Ordering::SeqCst);
+                let _ = PostMessageW(Some(hwnd), WM_CAPTURED, WPARAM(0), LPARAM(0));
+            } else if let Ok(mut sq) = CAP_SEQ.lock() {
+                sq.clear();
+            }
+        }
         return LRESULT(1);
     }
     CallNextHookEx(None, code, w, l)
@@ -2567,6 +2614,7 @@ pub fn run(core: Arc<Core>, for_dark: bool, tray: Option<TrayIcon>, first_run: b
         );
 
         SetTimer(Some(hwnd), 1, 100, None);
+        ensure_hook(hwnd);
         if first_run {
             core.show_window();
         } else {
@@ -2611,9 +2659,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_CREATE => LRESULT(0),
             WM_CAPTURED => {
                 if let Some(g) = gui_of(hwnd) {
-                    let vk = CAP_VK.swap(0, Ordering::SeqCst);
-                    let mods = CAP_MODS.swap(0, Ordering::SeqCst);
-                    let spec = if vk != 0 { Some(crate::hotkey::format(mods, vk)) } else { None };
+                    let spec = CAP_SPEC.lock().ok().and_then(|s| s.clone());
                     stop_capture();
                     if let Some(spec) = spec {
                         if let Some((mi, ei, _)) = g.mon_capture {

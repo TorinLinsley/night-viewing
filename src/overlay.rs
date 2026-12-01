@@ -50,14 +50,10 @@ static SELECTION: Mutex<(bool, Vec<String>)> = Mutex::new((false, Vec::new()));
 static LEVELS: Mutex<Vec<(String, f32)>> = Mutex::new(Vec::new());
 static BRUSH: AtomicUsize = AtomicUsize::new(0);
 static CORE: OnceLock<Arc<Core>> = OnceLock::new();
-static HK_KEYS: [AtomicU64; 4] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
 static HK_SIG: AtomicU64 = AtomicU64::new(u64::MAX);
-static MON_REG: Mutex<Vec<(i32, String, u8, f32, u32, u32)>> = Mutex::new(Vec::new());
+static MON_REG: Mutex<Vec<(i32, String, u8, f32, String)>> = Mutex::new(Vec::new());
+static HK_REG: Mutex<Vec<(i32, u32, u32, String)>> = Mutex::new(Vec::new());
+static EXT: Mutex<Vec<(i32, Vec<u32>)>> = Mutex::new(Vec::new());
 static REG_IDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 static LAST_STRUCT: Mutex<String> = Mutex::new(String::new());
 
@@ -71,18 +67,12 @@ pub fn apply(cfg: &Config) {
     PASSTHROUGH.store(cfg.passthrough, Ordering::Relaxed);
     HOTKEYS.store(cfg.hotkeys, Ordering::Relaxed);
     let specs = [&cfg.hk_inc, &cfg.hk_dec, &cfg.hk_off, &cfg.hk_toggle];
-    for (i, spec) in specs.iter().enumerate() {
-        let packed = crate::hotkey::parse(spec)
-            .map(|(mods, vk)| ((mods as u64) << 32) | vk as u64)
-            .unwrap_or(0);
-        HK_KEYS[i].store(packed, Ordering::Relaxed);
-    }
     let mut mon_sig = String::new();
     for (dev, list) in cfg.mon_hk.iter() {
         mon_sig.push_str(dev);
         mon_sig.push('|');
         for e in list {
-            mon_sig.push_str(&format!("{},{},{},{};", e.act, e.step, e.spec, crate::hotkey::parse(&e.spec).map(|(m, v)| (m, v)).unwrap_or((0, 0)).0));
+            mon_sig.push_str(&format!("{},{},{};", e.act, e.step, e.spec));
         }
     }
     let structural = format!(
@@ -104,17 +94,30 @@ pub fn apply(cfg: &Config) {
         .map(|s| s.as_str() != structural)
         .unwrap_or(true);
     if changed {
+        let mut hk: Vec<(i32, u32, u32, String)> = Vec::new();
+        let mut ext: Vec<(i32, Vec<u32>)> = Vec::new();
         if let Ok(mut reg) = MON_REG.lock() {
             reg.clear();
             for (i, m) in winapi_util::monitors().iter().enumerate().take(8) {
                 if let Some(list) = cfg.mon_hk.get(&m.device) {
                     for (k, e) in list.iter().enumerate().take(8) {
-                        if let Some((mods, vk)) = crate::hotkey::parse(&e.spec) {
-                            reg.push((100 + (i as i32) * 10 + k as i32, m.device.clone(), e.act, e.step, mods, vk));
-                        }
+                        reg.push((100 + (i as i32) * 10 + k as i32, m.device.clone(), e.act, e.step, e.spec.clone()));
                     }
                 }
             }
+            for (id, _dev, _act, _step, spec) in reg.iter() {
+                push_binding(*id, spec, &mut hk, &mut ext);
+            }
+        }
+        for (i, spec) in specs.iter().enumerate() {
+            let id = [HK_INC, HK_DEC, HK_RESET, HK_TOGGLE][i];
+            push_binding(id, spec, &mut hk, &mut ext);
+        }
+        if let Ok(mut r) = HK_REG.lock() {
+            *r = hk;
+        }
+        if let Ok(mut e) = EXT.lock() {
+            *e = ext;
         }
         if let Ok(mut s) = LAST_STRUCT.lock() {
             *s = structural;
@@ -305,22 +308,13 @@ unsafe fn apply_visual() {
 unsafe fn sync_hotkeys(control: HWND) {
     unsafe {
         let want = HOTKEYS.load(Ordering::Relaxed);
-        let mut plan: Vec<(i32, u32, u32)> = Vec::new();
+        let mut plan: Vec<(i32, u32, u32, String)> = Vec::new();
         if want {
-            for (i, id) in [HK_INC, HK_DEC, HK_RESET, HK_TOGGLE].iter().enumerate() {
-                let packed = HK_KEYS[i].load(Ordering::Relaxed);
-                if packed == 0 {
-                    continue;
-                }
-                plan.push((*id, (packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32));
-            }
-            if let Ok(reg) = MON_REG.lock() {
-                for (id, _dev, _act, _step, mods, vk) in reg.iter() {
-                    plan.push((*id, *mods, *vk));
-                }
+            if let Ok(reg) = HK_REG.lock() {
+                plan.extend(reg.iter().cloned());
             }
         }
-        let sig = plan.iter().fold(want as u64, |acc, (id, mods, vk)| {
+        let sig = plan.iter().fold(want as u64, |acc, (id, mods, vk, _)| {
             acc.wrapping_mul(131)
                 .wrapping_add(*id as u64)
                 .wrapping_mul(131)
@@ -335,7 +329,7 @@ unsafe fn sync_hotkeys(control: HWND) {
             }
         }
         if want {
-            for (id, mods, vk) in plan {
+            for (id, mods, vk, spec) in plan {
                 match RegisterHotKey(Some(control), id, HOT_KEY_MODIFIERS(mods), vk) {
                     Ok(()) => {
                         log("hotkey", &format!("{id} ok mods={mods} vk={vk}"));
@@ -343,7 +337,16 @@ unsafe fn sync_hotkeys(control: HWND) {
                             ids.push(id);
                         }
                     }
-                    Err(e) => log("hotkey-fail", &format!("{id} mods={mods} vk={vk} err={e}")),
+                    Err(e) => {
+                        log("hotkey-fail", &format!("{id} mods={mods} vk={vk} err={e}"));
+                        if let Some(seq) = crate::hotkey::parse_seq(&spec) {
+                            if let Ok(mut x) = EXT.lock() {
+                                if !x.iter().any(|(k, _)| *k == id) {
+                                    x.push((id, seq));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -419,13 +422,50 @@ fn run() {
     }
 }
 
+fn push_binding(id: i32, spec: &str, hk: &mut Vec<(i32, u32, u32, String)>, ext: &mut Vec<(i32, Vec<u32>)>) {
+    match crate::hotkey::standard(spec) {
+        Some((mods, vk)) => {
+            let _ = (mods, hk);
+            ext.push((id, crate::hotkey::parse_seq(spec).unwrap_or_else(|| vec![crate::hotkey::canon(vk)])));
+        }
+        None => {
+            if let Some(seq) = crate::hotkey::parse_seq(spec) {
+                if seq.len() > 1 || !crate::hotkey::is_mod(seq[0]) {
+                    ext.push((id, seq));
+                }
+            }
+        }
+    }
+}
+
+pub fn match_extra(vk: u32, held: &[u32]) -> Option<(i32, Vec<u32>)> {
+    if !HOTKEYS.load(Ordering::Relaxed) {
+        return None;
+    }
+    let c = crate::hotkey::canon(vk);
+    let ext = EXT.lock().ok()?;
+    for (id, seq) in ext.iter() {
+        if seq.last() != Some(&c) {
+            continue;
+        }
+        if seq[..seq.len() - 1].iter().all(|k| held.contains(k)) {
+            return Some((*id, seq.clone()));
+        }
+    }
+    None
+}
+
+pub fn fire(id: i32) {
+    handle_hotkey(id);
+}
+
 fn handle_hotkey(raw: i32) {
     if raw >= 100 {
         if let Some(core) = CORE.get() {
             let entry = MON_REG.lock().ok().and_then(|reg| {
                 reg.iter()
                     .find(|(id, ..)| *id == raw)
-                    .map(|(_, d, a, s, _, _)| (d.clone(), *a, *s))
+                    .map(|(_, d, a, s, _)| (d.clone(), *a, *s))
             });
             if let Some((device, act, step)) = entry {
                 let cur = core.level_of(&device);
